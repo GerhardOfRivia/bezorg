@@ -27,6 +27,9 @@ type Server struct {
 
 	// FailLogins makes the next N successful USER/PASS exchanges return 421.
 	FailLogins atomic.Int32
+	// FailLogin530 makes the next N PASS commands return 530, the reply many
+	// shared hosts use when an account is at its session cap.
+	FailLogin530 atomic.Int32
 	// ChunkDelay pauses between data chunks so clients can send NOOP.
 	ChunkDelay time.Duration
 
@@ -165,6 +168,10 @@ func (c *ctrl) command(line string) error {
 			c.s.FailLogins.Add(-1)
 			_ = c.write("421 too many connections")
 			return io.EOF
+		}
+		if c.s.FailLogin530.Load() > 0 {
+			c.s.FailLogin530.Add(-1)
+			return c.write("530 Login incorrect")
 		}
 		if arg != c.s.Password {
 			return c.write("530 login incorrect")

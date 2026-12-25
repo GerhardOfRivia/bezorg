@@ -92,7 +92,7 @@ remote: /outgoing/2026-11-17
 local: /data/imagery/2026-11-17
 ```
 
-`protocol: auto` reads the service banner. An `SSH-` banner selects SFTP and a `220` banner selects plain FTP. Explicit and implicit FTPS are not guessed; set `ftps` or `ftps-implicit`.
+`protocol: auto` reads the service banner once per job and reuses that result for later dials. An `SSH-` banner selects SFTP and a `220` banner selects plain FTP. Explicit and implicit FTPS are not guessed; set `ftps` or `ftps-implicit`.
 
 ## What the daemon stores
 
@@ -111,8 +111,8 @@ Listing uses MLSD when the server advertises it, with LIST as a fallback. FTP is
 - **Atomic completion.** The partial file is synced, the size is checked, and an optional checksum is checked. Only then is it renamed onto the final path.
 - **Mixed files.** Files at or above `large_min_bytes` (default 64 MiB), files of at least 8 MiB, use a separate lane. `large_concurrency` caps that lane (default 2 when concurrency is higher). The other workers stay on the small-file lane, so one multi-gigabyte raster cannot occupy every connection.
 - **Keepalive.** During a long FTP transfer the control connection sends `NOOP`. SSH sends `keepalive@openssh.com`. TCP keepalive is enabled on both. A server that rejects a mid-transfer `NOOP` is disconnected and the next file dials again; the bytes already on disk are kept.
-- **Retries.** Timeouts, resets, short reads, `421`, `425`, and `426` retry with exponential backoff and a new connection. `421` also pulls one connection slot out of circulation for 30 seconds. Authentication failures and missing files do not retry. `job_retries` runs the whole job again after a transient failure; completed files are skipped.
-- **Checksums.** FTP uses `HASH` (then `XSHA256`, `XSHA1`, `XMD5`, or `MD5`) when the server advertises it. Otherwise a sidecar named `<file>.sha256`, `<file>.sha1`, or `<file>.md5` is read. `checksum: require` fails a file when neither is available. SFTP has no standard hash command, so only sidecars are used. Checksums are streamed from disk after the download, not held in memory.
+- **Retries.** Timeouts, resets, short reads, `421`, `425`, `426`, and `530` retry with exponential backoff and a new connection. `421` and `530` also pull one connection slot out of circulation for 30 seconds. Shared FTP accounts often answer a session cap with `530`, including a generic login failure, so that reply is retried. Missing files do not retry. `job_retries` runs the whole job again after a transient failure; completed files are skipped.
+- **Checksums.** FTP uses `HASH` (then `XSHA256`, `XSHA1`, `XMD5`, or `MD5`) on the same worker connection that downloaded the file. Otherwise a sidecar named `<file>.sha256`, `<file>.sha1`, or `<file>.md5` is read. `checksum: require` fails a file when neither is available. SFTP has no standard hash command, so only sidecars are used. Checksums are streamed from disk after the download, not held in memory.
 - **Passive FTP.** Data connections are passive. EPSV is tried first and then PASV. The PASV address is replaced with the control host unless `trust_pasv_ip` is set. `--disable-epsv` and `--force-ipv4` cover the usual broken servers.
 - **Bandwidth.** `--bandwidth 20M` (or `bandwidth:` as a byte count in YAML) is a global token bucket shared by every worker in the job.
 
@@ -575,7 +575,7 @@ Text logs are the default. `--log-format json` switches the daemon and foregroun
 
 ## Operational notes
 
-- Prefer fewer connections over a faster listing. Six connections, two of them large, is a reasonable start for a delivery server that also limits sessions. Raise `concurrency` only after the server accepts it. A `421` backs off and temporarily reduces the number of new dials.
+- Prefer fewer connections over a faster listing. Six connections, two of them large, is a reasonable start for a delivery server that also limits sessions. Raise `concurrency` only after the server accepts it. A `421` or `530` backs off, opens a new connection, and temporarily reduces the number of new dials. The daemon also caps connections to one host across jobs with `--max-host-connections` (default 6).
 - Very large rasters are streamed in 256 KiB chunks (smaller when a bandwidth limit is set). They are not loaded into memory.
 - If a download stalls, the stall timeout closes the data connection and the next attempt continues from the partial file. The remote file is not trusted until its size matches and, when configured, its checksum matches.
 - FTPS session tickets are cached so data connections can resume the TLS session. Servers that require session reuse are the usual reason an explicit FTPS listing succeeds and the first `RETR` fails; the retry dials again with the same cache.

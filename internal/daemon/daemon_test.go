@@ -438,3 +438,157 @@ func TestDaemonExportsJobMetrics(t *testing.T) {
 		t.Fatal("daemon did not stop")
 	}
 }
+
+func TestHostSlotsClampToCap(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Concurrency = 6
+	if got := jobSlots(cfg, 6); got != 6 {
+		t.Fatalf("slots = %d", got)
+	}
+	if got := jobSlots(cfg, 2); got != 2 {
+		t.Fatalf("clamped slots = %d", got)
+	}
+	if hostKey(config.Config{Host: "Files.Example"}) != "files.example" {
+		t.Fatal("host key should be case-insensitive")
+	}
+}
+
+func TestDaemonCapsConnectionsPerHost(t *testing.T) {
+	srv, err := ftptest.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	srv.Put("/srv/a.bin", bytes.Repeat([]byte("a"), 8<<10))
+	srv.Put("/srv/b.bin", bytes.Repeat([]byte("b"), 8<<10))
+	srv.ChunkDelay = 30 * time.Millisecond
+
+	root := t.TempDir()
+	socketPath := filepath.Join(os.TempDir(), "bz-host-"+strconv.FormatInt(int64(os.Getpid()), 10)+".sock")
+	defer os.Remove(socketPath)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Options{
+			StateDir:           filepath.Join(root, "state"),
+			Socket:             socketPath,
+			Logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Version:            "test",
+			MaxJobs:            2,
+			MaxHostConnections: 2,
+		})
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(socketPath); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	client := control.NewClient(socketPath)
+	host, portText, err := net.SplitHostPort(srv.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, _ := strconv.Atoi(portText)
+	submit := func(remote, local string) job.Record {
+		t.Helper()
+		cfg := config.Defaults()
+		cfg.Protocol = config.ProtocolFTP
+		cfg.Host = host
+		cfg.Port = port
+		cfg.User = srv.User
+		cfg.Password = srv.Password
+		cfg.Remote = remote
+		cfg.Local = local
+		cfg.Checksum = config.ChecksumOff
+		cfg.Concurrency = 2
+		cfg.Keepalive = 0
+		cfg.Retries = 3
+		cfg.RetryBase = config.Duration(10 * time.Millisecond)
+		cfg.RetryMax = config.Duration(50 * time.Millisecond)
+		cfg.ConnectTimeout = config.Duration(2 * time.Second)
+		cfg.StallTimeout = config.Duration(2 * time.Second)
+		cfg.CommandTimeout = config.Duration(2 * time.Second)
+		cfg.JobRetries = 0
+		cfg, err = config.Validate(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rec job.Record
+		var submitErr error
+		for time.Now().Before(deadline) {
+			call, cancelCall := context.WithTimeout(context.Background(), time.Second)
+			rec, submitErr = client.Submit(call, cfg)
+			cancelCall()
+			if submitErr == nil && rec.ID != "" {
+				return rec
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("submit %s: %v", remote, submitErr)
+		return job.Record{}
+	}
+
+	first := submit("/srv/a.bin", filepath.Join(root, "out-a"))
+	second := submit("/srv/b.bin", filepath.Join(root, "out-b"))
+
+	waitUntil := time.Now().Add(3 * time.Second)
+	sawQueued := false
+	for time.Now().Before(waitUntil) {
+		call, cancelCall := context.WithTimeout(context.Background(), time.Second)
+		one, err1 := client.Get(call, first.ID)
+		two, err2 := client.Get(call, second.ID)
+		cancelCall()
+		if err1 == nil && err2 == nil {
+			running := 0
+			queued := 0
+			for _, rec := range []job.Record{one, two} {
+				switch rec.State {
+				case job.StateRunning:
+					running++
+				case job.StateQueued:
+					queued++
+				}
+			}
+			if running == 1 && queued == 1 {
+				sawQueued = true
+				break
+			}
+			if job.Terminal(one.State) && job.Terminal(two.State) {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !sawQueued {
+		t.Fatal("expected the second job to wait for the host connection cap")
+	}
+
+	waitUntil = time.Now().Add(15 * time.Second)
+	for time.Now().Before(waitUntil) {
+		call, cancelCall := context.WithTimeout(context.Background(), time.Second)
+		one, err1 := client.Get(call, first.ID)
+		two, err2 := client.Get(call, second.ID)
+		cancelCall()
+		if err1 == nil && err2 == nil && job.Terminal(one.State) && job.Terminal(two.State) {
+			if one.State != job.StateCompleted || two.State != job.StateCompleted {
+				t.Fatalf("states %s %s errors %s %s", one.State, two.State, one.Error, two.Error)
+			}
+			cancel()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("daemon did not stop")
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("jobs did not finish")
+}

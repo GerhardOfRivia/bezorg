@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/GerhardOfRivia/bezorg/internal/config"
@@ -18,10 +19,19 @@ import (
 	"github.com/GerhardOfRivia/bezorg/internal/remote"
 )
 
+type resolvedAddr struct {
+	protocol string
+	port     int
+}
+
+var resolvedCache sync.Map
+
 // ResolveProtocol fills cfg.Protocol and cfg.Port. Auto reads the service
 // banner: an SSH banner selects SFTP and a 220 banner selects FTP.
 // Explicit FTPS is never guessed from a clear-text banner; set protocol to
-// ftps or ftps-implicit for TLS servers.
+// ftps or ftps-implicit for TLS servers. A successful auto result is reused
+// for the same host and port so later dials do not open another probe
+// connection.
 func ResolveProtocol(ctx context.Context, cfg config.Config) (config.Config, error) {
 	cfg, err := config.Validate(cfg)
 	if err != nil {
@@ -33,7 +43,14 @@ func ResolveProtocol(ctx context.Context, cfg config.Config) (config.Config, err
 		}
 		return cfg, nil
 	}
+	if cached, ok := resolvedCache.Load(resolveKey(cfg.Host, cfg.Port)); ok {
+		hit := cached.(resolvedAddr)
+		cfg.Protocol = hit.protocol
+		cfg.Port = hit.port
+		return cfg, nil
+	}
 	timeout := cfg.ConnectTimeout.Std()
+	requestedPort := cfg.Port
 	ports := []int{cfg.Port}
 	if cfg.Port == 0 {
 		ports = []int{21, 22}
@@ -44,6 +61,9 @@ func ResolveProtocol(ctx context.Context, cfg config.Config) (config.Config, err
 		if err == nil {
 			cfg.Protocol = protocol
 			cfg.Port = port
+			hit := resolvedAddr{protocol: protocol, port: port}
+			resolvedCache.Store(resolveKey(cfg.Host, requestedPort), hit)
+			resolvedCache.Store(resolveKey(cfg.Host, port), hit)
 			return cfg, nil
 		}
 		last = err
@@ -119,6 +139,10 @@ func probe(ctx context.Context, host string, port int, timeout time.Duration) (s
 	default:
 		return "", fmt.Errorf("unrecognized banner %q from %s", truncate(banner, 80), addr)
 	}
+}
+
+func resolveKey(host string, port int) string {
+	return strings.ToLower(strings.TrimSpace(host)) + ":" + fmt.Sprintf("%d", port)
 }
 
 func refused(err error) bool {

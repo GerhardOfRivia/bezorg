@@ -39,6 +39,10 @@ type Session struct {
 	keepStop chan struct{}
 	keepDone chan struct{}
 	keeping  bool
+
+	hashReady bool
+	hashAlgos map[string]bool
+	hasHASH   bool
 }
 
 // Dial logs in and switches the session to binary mode.
@@ -136,7 +140,7 @@ func Dial(ctx context.Context, cfg config.Config, logger *slog.Logger) (*Session
 		return conn.Login(cfg.User, cfg.Password)
 	}); err != nil {
 		_ = conn.Quit()
-		return nil, fmt.Errorf("ftp: login: %w", err)
+		return nil, fmt.Errorf("ftp: login: %w", loginError(err))
 	}
 	if err := conn.Type(ftplib.TransferTypeBinary); err != nil {
 		_ = conn.Quit()
@@ -657,4 +661,28 @@ func isNotFound(err error) bool {
 		return true
 	}
 	return false
+}
+
+// loginError keeps the FTP status on a rejected login. The FTP library drops
+// the code when USER itself is refused, which shared hosts often do with 530
+// once the account is at its session cap.
+func loginError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var tp *textproto.Error
+	if errors.As(err, &tp) {
+		return err
+	}
+	var ne net.Error
+	if errors.As(err, &ne) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	msg := err.Error()
+	code := 530
+	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "too many") || strings.Contains(lower, "421") {
+		code = 421
+	}
+	return &textproto.Error{Code: code, Msg: msg}
 }

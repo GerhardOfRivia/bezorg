@@ -67,14 +67,20 @@ type Result struct {
 // DialFunc opens one protocol session.
 type DialFunc func(ctx context.Context, cfg config.Config) (remote.Session, error)
 
-// SumFunc opens a server-side checksum helper. It may be nil.
+// SumFunc opens a server-side checksum helper. It may be nil. Production
+// FTP sessions hash on the worker connection; Sum is kept for tests and
+// for servers that need a helper the session cannot provide.
 type SumFunc func(ctx context.Context, cfg config.Config) (remote.Checksummer, error)
+
+// ResolveFunc fills protocol and port before the first dial. It may be nil.
+type ResolveFunc func(ctx context.Context, cfg config.Config) (config.Config, error)
 
 // Request is one engine invocation.
 type Request struct {
 	Config     config.Config
 	Dial       DialFunc
 	Sum        SumFunc
+	Resolve    ResolveFunc
 	Logger     *slog.Logger
 	OnProgress func(Snapshot)
 	// JobID is copied into the completion manifest. Foreground runs leave it empty.
@@ -117,6 +123,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		cfg:                  cfg,
 		dial:                 req.Dial,
 		sum:                  req.Sum,
+		resolve:              req.Resolve,
 		log:                  logger,
 		progress:             req.OnProgress,
 		inflight:             map[string]*FileProgress{},
@@ -132,8 +139,14 @@ type engine struct {
 	cfg      config.Config
 	dial     DialFunc
 	sum      SumFunc
+	resolve  ResolveFunc
 	log      *slog.Logger
 	progress func(Snapshot)
+
+	paceMu     sync.Mutex
+	limitUntil time.Time
+	loginGap   time.Duration
+	lastLogin  time.Time
 
 	externalID           string
 	jobID                string
@@ -163,6 +176,12 @@ func (e *engine) run(ctx context.Context) (Result, error) {
 		}
 		e.bufSize = burst
 		e.limiter = rate.NewLimiter(rate.Limit(e.cfg.Bandwidth), burst)
+	}
+	e.gate = newGate(e.cfg.Concurrency)
+	if err := e.resolveProtocol(ctx); err != nil {
+		e.noteError(err, retry.Classify(err) == retry.KindFatal)
+		e.emit()
+		return e.result(false), err
 	}
 	e.setPhase("listing")
 	e.log.Info("listing remote path", "host", e.cfg.Host, "remote", e.cfg.Remote, "protocol", e.cfg.Protocol)
@@ -201,7 +220,7 @@ func (e *engine) run(ctx context.Context) (Result, error) {
 	}
 
 	if e.cfg.Checksum != config.ChecksumOff && e.sum != nil && len(files) > 0 {
-		sums, sumErr := e.sum(ctx, e.cfg)
+		sums, sumErr := e.openChecksummer(ctx)
 		if sumErr != nil {
 			if e.cfg.Checksum == config.ChecksumRequire && retry.Classify(sumErr) == retry.KindFatal {
 				e.noteError(sumErr, true)
@@ -211,7 +230,7 @@ func (e *engine) run(ctx context.Context) (Result, error) {
 			e.log.Warn("server checksum helper unavailable; size checks still apply", "error", sumErr)
 		} else if sums != nil {
 			e.sums = sums
-			defer sums.Close()
+			defer e.closeChecksummer(sums)
 		}
 	}
 
@@ -225,7 +244,6 @@ func (e *engine) run(ctx context.Context) (Result, error) {
 	if workers > len(files) {
 		workers = len(files)
 	}
-	e.gate = newGate(e.cfg.Concurrency)
 	queue := newWorkQueue(files, e.cfg.Concurrency, e.cfg.EffectiveLarge())
 	smallPending, largePending := queue.depth()
 	metrics.QueueAdd("small", smallPending)
@@ -297,13 +315,20 @@ func (e *engine) list(ctx context.Context) (remote.Listing, error) {
 		if err := ctx.Err(); err != nil {
 			return remote.Listing{}, err
 		}
+		if err := e.acquireDial(ctx); err != nil {
+			return remote.Listing{}, err
+		}
 		sess, err := e.dial(ctx, e.cfg)
 		if err != nil {
+			e.gate.Release()
 			last = err
 			e.log.Warn("list dial failed", "attempt", attempt, "error", err)
 			if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 				metrics.Connection(e.proto(), "error")
 				e.noteFailure("dial", err, attempt)
+			}
+			if retry.Classify(err) == retry.KindLimit {
+				e.noteLimit(ctx)
 			}
 			if !e.canRetry(err, attempt) {
 				e.observeListing(ctx, "error", started)
@@ -318,6 +343,7 @@ func (e *engine) list(ctx context.Context) (remote.Listing, error) {
 		metrics.Connection(protocolOf(sess, e.proto()), "success")
 		listing, err := sess.List(ctx, e.cfg.Remote)
 		_ = sess.Close()
+		e.gate.Release()
 		if err == nil {
 			e.observeListing(ctx, "success", started)
 			return listing, nil
@@ -326,6 +352,9 @@ func (e *engine) list(ctx context.Context) (remote.Listing, error) {
 		e.log.Warn("list failed", "attempt", attempt, "error", err)
 		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 			e.noteFailure("list", err, attempt)
+		}
+		if retry.Classify(err) == retry.KindLimit {
+			e.noteLimit(ctx)
 		}
 		if !e.canRetry(err, attempt) {
 			e.observeListing(ctx, "error", started)
@@ -347,6 +376,149 @@ func (e *engine) observeListing(ctx context.Context, result string, started time
 		return
 	}
 	metrics.ObserveListing(e.proto(), result, time.Since(started))
+}
+
+func (e *engine) resolveProtocol(ctx context.Context) error {
+	if e.resolve == nil {
+		return nil
+	}
+	var last error
+	for attempt := 1; attempt <= e.cfg.Retries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := e.acquireDial(ctx); err != nil {
+			return err
+		}
+		resolved, err := e.resolve(ctx, e.cfg)
+		e.gate.Release()
+		if err == nil {
+			e.cfg = resolved
+			return nil
+		}
+		last = err
+		e.log.Warn("protocol detect failed", "attempt", attempt, "error", err)
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			e.noteFailure("dial", err, attempt)
+		}
+		if !e.canRetry(err, attempt) {
+			return err
+		}
+		if err := retry.Sleep(ctx, retry.Backoff(attempt, e.cfg.RetryBase.Std(), e.cfg.RetryMax.Std())); err != nil {
+			return err
+		}
+	}
+	if last == nil {
+		last = errors.New("transfer: protocol detection failed")
+	}
+	return last
+}
+
+func (e *engine) acquireDial(ctx context.Context) error {
+	if err := e.waitForPace(ctx); err != nil {
+		return err
+	}
+	if e.gate == nil {
+		return nil
+	}
+	return e.gate.Acquire(ctx)
+}
+
+func (e *engine) waitForPace(ctx context.Context) error {
+	for {
+		e.paceMu.Lock()
+		until := e.limitUntil
+		gap := e.loginGap
+		last := e.lastLogin
+		now := time.Now()
+		wait := time.Duration(0)
+		if until.After(now) {
+			wait = until.Sub(now)
+		}
+		if gap > 0 && !last.IsZero() {
+			if spaced := last.Add(gap).Sub(now); spaced > wait {
+				wait = spaced
+			}
+		}
+		if wait <= 0 {
+			e.lastLogin = now
+			e.paceMu.Unlock()
+			return nil
+		}
+		e.paceMu.Unlock()
+		if err := retry.Sleep(ctx, wait); err != nil {
+			return err
+		}
+	}
+}
+
+func (e *engine) noteLimit(ctx context.Context) {
+	if e.gate != nil {
+		e.gate.Penalize(ctx, 30*time.Second)
+		metrics.Penalty(e.proto())
+	}
+	e.paceMu.Lock()
+	if e.loginGap <= 0 {
+		e.loginGap = 250 * time.Millisecond
+	} else if e.loginGap < 2*time.Second {
+		e.loginGap *= 2
+		if e.loginGap > 2*time.Second {
+			e.loginGap = 2 * time.Second
+		}
+	}
+	e.limitUntil = time.Now().Add(e.loginGap)
+	e.paceMu.Unlock()
+}
+
+// openChecksummer dials the hash helper, retrying session-limit replies with a
+// delay and a new connection. Shared FTP accounts often reject the extra login.
+func (e *engine) openChecksummer(ctx context.Context) (remote.Checksummer, error) {
+	var last error
+	for attempt := 1; attempt <= e.cfg.Retries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := e.acquireDial(ctx); err != nil {
+			return nil, err
+		}
+		sums, err := e.sum(ctx, e.cfg)
+		if err == nil {
+			if sums == nil && e.gate != nil {
+				e.gate.Release()
+			}
+			return sums, nil
+		}
+		if e.gate != nil {
+			e.gate.Release()
+		}
+		last = err
+		e.log.Warn("checksum helper dial failed", "attempt", attempt, "error", err)
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			e.noteFailure("checksum", err, attempt)
+		}
+		if !e.canRetry(err, attempt) {
+			return nil, err
+		}
+		if retry.Classify(err) == retry.KindLimit {
+			e.noteLimit(ctx)
+		}
+		if err := retry.Sleep(ctx, retry.Backoff(attempt, e.cfg.RetryBase.Std(), e.cfg.RetryMax.Std())); err != nil {
+			return nil, err
+		}
+	}
+	if last == nil {
+		last = errors.New("transfer: checksum helper failed")
+	}
+	return nil, last
+}
+
+func (e *engine) closeChecksummer(sums remote.Checksummer) {
+	if sums != nil {
+		_ = sums.Close()
+	}
+	if e.gate != nil {
+		e.gate.Release()
+	}
 }
 
 func (e *engine) prepare(listing remote.Listing) ([]remoteFile, error) {
@@ -390,9 +562,9 @@ func (e *engine) localIsDir() bool {
 
 func (e *engine) worker(ctx context.Context, index int, queue *workQueue) error {
 	if index > 0 {
-		stagger := time.Duration(index) * 100 * time.Millisecond
-		if stagger > 2*time.Second {
-			stagger = 2 * time.Second
+		stagger := time.Duration(index) * 250 * time.Millisecond
+		if stagger > 3*time.Second {
+			stagger = 3 * time.Second
 		}
 		if err := retry.Sleep(ctx, stagger); err != nil {
 			return err
@@ -477,8 +649,7 @@ func (e *engine) transfer(ctx context.Context, sess *remote.Session, held *bool,
 			e.dropSession(sess, held)
 		}
 		if kind == retry.KindLimit {
-			e.gate.Penalize(ctx, 30*time.Second)
-			metrics.Penalty(e.proto())
+			e.noteLimit(ctx)
 		}
 		if err := retry.Sleep(ctx, retry.Backoff(attempt, e.cfg.RetryBase.Std(), e.cfg.RetryMax.Std())); err != nil {
 			return err
@@ -495,7 +666,7 @@ func (e *engine) ensureSession(ctx context.Context, sess *remote.Session, held *
 		return nil
 	}
 	e.dropSession(sess, held)
-	if err := e.gate.Acquire(ctx); err != nil {
+	if err := e.acquireDial(ctx); err != nil {
 		return err
 	}
 	*held = true
@@ -506,8 +677,7 @@ func (e *engine) ensureSession(ctx context.Context, sess *remote.Session, held *
 		if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 			metrics.Connection(e.proto(), "error")
 			if retry.Classify(err) == retry.KindLimit {
-				e.gate.Penalize(ctx, 30*time.Second)
-				metrics.Penalty(e.proto())
+				e.noteLimit(ctx)
 			}
 		}
 		return err
@@ -679,7 +849,26 @@ func (e *engine) expectedSum(ctx context.Context, sess remote.Session, file remo
 	if algo == "" {
 		algo = config.AlgoAuto
 	}
-	if e.sums != nil {
+	if hashed, ok := sess.(interface {
+		Sum(context.Context, string, string) (string, bool, error)
+	}); ok {
+		sum, ok, err = hashed.Sum(ctx, file.remote, algo)
+		if err != nil {
+			if retry.Classify(err) == retry.KindFatal && e.cfg.Checksum == config.ChecksumRequire {
+				return "", algo, false, err
+			}
+			if retry.Transient(err) {
+				return "", algo, false, err
+			}
+			ok = false
+		}
+		if ok {
+			if algo == config.AlgoAuto {
+				algo = algoFromSum(sum)
+			}
+			return strings.ToLower(sum), algo, true, nil
+		}
+	} else if e.sums != nil {
 		sum, ok, err = e.sums.Sum(ctx, file.remote, algo)
 		if err != nil {
 			if retry.Classify(err) == retry.KindFatal && e.cfg.Checksum == config.ChecksumRequire {

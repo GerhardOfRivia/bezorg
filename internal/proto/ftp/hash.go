@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/textproto"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/GerhardOfRivia/bezorg/internal/config"
@@ -51,6 +52,7 @@ func (noopSum) Sum(context.Context, string, string) (string, bool, error) {
 func (noopSum) Close() error { return nil }
 
 type hashClient struct {
+	mu      sync.Mutex
 	conn    net.Conn
 	text    *textproto.Conn
 	algos   map[string]bool
@@ -162,6 +164,8 @@ func (h *hashClient) Sum(ctx context.Context, remotePath, algo string) (string, 
 	if err := ctx.Err(); err != nil {
 		return "", false, err
 	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	chosen := chooseAlgo(h.algos, algo)
 	if chosen == "" {
 		return "", false, nil
@@ -206,13 +210,135 @@ func (h *hashClient) Sum(ctx context.Context, remotePath, algo string) (string, 
 }
 
 func (h *hashClient) Close() error {
-	if h == nil || h.text == nil {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.text == nil {
 		return nil
 	}
 	_, _ = h.text.Cmd("QUIT")
 	err := h.text.Close()
 	h.text = nil
 	return err
+}
+
+// Sum asks this logged-in session for a server-side digest. HASH runs on the
+// worker connection so a checksum does not consume another login.
+func (s *Session) Sum(ctx context.Context, remotePath, algo string) (string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	if err := s.nudge(); err != nil {
+		return "", false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dirty || s.closed || s.conn == nil {
+		return "", false, errors.New("ftp: control connection is unusable")
+	}
+	text, err := serverText(s.conn)
+	if err != nil {
+		return "", false, err
+	}
+	if !s.hashReady {
+		features, featErr := feat(text)
+		if featErr != nil {
+			s.dirty = true
+			return "", false, featErr
+		}
+		s.hashAlgos, s.hasHASH = hashSupport(features)
+		s.hashReady = true
+		s.lastCmd = time.Now()
+	}
+	if len(s.hashAlgos) == 0 && !s.hasHASH {
+		return "", false, nil
+	}
+	sum, ok, err := hashOn(text, s.hashAlgos, s.hasHASH, remotePath, algo)
+	if err != nil {
+		s.dirty = true
+		return "", false, err
+	}
+	s.lastCmd = time.Now()
+	return sum, ok, nil
+}
+
+func hashSupport(features map[string]string) (map[string]bool, bool) {
+	algos := map[string]bool{}
+	hasHASH := false
+	if desc, ok := features["HASH"]; ok {
+		hasHASH = true
+		upper := strings.ToUpper(desc)
+		if strings.Contains(upper, "SHA-256") || strings.Contains(upper, "SHA256") {
+			algos["sha256"] = true
+		}
+		if strings.Contains(upper, "SHA-1") || strings.Contains(upper, "SHA1") {
+			algos["sha1"] = true
+		}
+		if strings.Contains(upper, "MD5") {
+			algos["md5"] = true
+		}
+		if len(algos) == 0 {
+			algos["sha256"] = true
+		}
+	}
+	if _, ok := features["XSHA256"]; ok {
+		algos["sha256"] = true
+	}
+	if _, ok := features["XSHA1"]; ok {
+		algos["sha1"] = true
+	}
+	if _, ok := features["XMD5"]; ok || features["MD5"] != "" || hasKey(features, "MD5") {
+		algos["md5"] = true
+	}
+	return algos, hasHASH
+}
+
+func hashOn(text *textproto.Conn, algos map[string]bool, hasHASH bool, remotePath, algo string) (string, bool, error) {
+	chosen := chooseAlgo(algos, algo)
+	if chosen == "" {
+		return "", false, nil
+	}
+	if hasHASH {
+		hashName := map[string]string{"sha256": "SHA-256", "sha1": "SHA-1", "md5": "MD5"}[chosen]
+		_, _, _ = command(text, "OPTS HASH "+hashName)
+		code, line, err := command(text, "HASH "+remotePath)
+		if err != nil {
+			return "", false, err
+		}
+		if code >= 200 && code < 300 {
+			if sum := extractHex(line); sum != "" {
+				return sum, true, nil
+			}
+		}
+	}
+	var cmds []string
+	switch chosen {
+	case "sha256":
+		cmds = []string{"XSHA256 " + remotePath}
+	case "sha1":
+		cmds = []string{"XSHA1 " + remotePath}
+	case "md5":
+		cmds = []string{"XMD5 " + remotePath, "MD5 " + remotePath}
+	}
+	var last error
+	for _, cmd := range cmds {
+		code, line, err := command(text, cmd)
+		if err != nil {
+			return "", false, err
+		}
+		if code >= 200 && code < 300 {
+			if sum := extractHex(line); sum != "" {
+				return sum, true, nil
+			}
+		}
+		last = fmt.Errorf("ftp: %s returned %d %s", cmd, code, line)
+	}
+	if last != nil {
+		return "", false, last
+	}
+	return "", false, nil
 }
 
 func chooseAlgo(have map[string]bool, want string) string {
@@ -245,11 +371,11 @@ func login(text *textproto.Conn, user, password string) error {
 			return err
 		}
 		if code != 230 {
-			return fmt.Errorf("ftp: login rejected: %d %s", code, msg)
+			return &textproto.Error{Code: code, Msg: msg}
 		}
 		return nil
 	default:
-		return fmt.Errorf("ftp: login rejected with %d", code)
+		return &textproto.Error{Code: code, Msg: "login rejected"}
 	}
 }
 

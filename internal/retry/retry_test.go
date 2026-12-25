@@ -22,9 +22,14 @@ func TestClassify(t *testing.T) {
 		{"421", &textproto.Error{Code: 421, Msg: "too many"}, KindLimit},
 		{"426", &textproto.Error{Code: 426, Msg: "closed"}, KindTransient},
 		{"550", &textproto.Error{Code: 550, Msg: "missing"}, KindFatal},
-		{"530", &textproto.Error{Code: 530, Msg: "login"}, KindFatal},
+		{"550 path", &textproto.Error{Code: 550, Msg: "missing /drop/530/scene.tif"}, KindFatal},
+		{"530", &textproto.Error{Code: 530, Msg: "login"}, KindLimit},
+		{"530 incorrect", &textproto.Error{Code: 530, Msg: "Login incorrect"}, KindLimit},
+		{"530 text", errors.New("ftp: login: 530 Login incorrect"), KindLimit},
+		{"not logged in", errors.New("530 Please login with USER and PASS"), KindLimit},
 		{"reset", syscall.ECONNRESET, KindTransient},
 		{"auth", errors.New("ssh: unable to authenticate"), KindFatal},
+		{"login incorrect", errors.New("login incorrect"), KindFatal},
 		{"stall", errors.New("read stall timeout"), KindTransient},
 	}
 	for _, tc := range cases {

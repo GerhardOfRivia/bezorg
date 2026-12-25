@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/GerhardOfRivia/bezorg/internal/config"
 	"github.com/GerhardOfRivia/bezorg/internal/metrics"
 	"github.com/GerhardOfRivia/bezorg/internal/remote"
 	"github.com/GerhardOfRivia/bezorg/internal/retry"
@@ -32,6 +33,12 @@ func (e *engine) rememberProtocol(sess remote.Session) {
 	e.mu.Lock()
 	if e.observed == "" {
 		e.observed = observed
+	}
+	if observed != "" && observed != "unknown" && observed != "auto" && (e.cfg.Protocol == "" || e.cfg.Protocol == "auto") {
+		e.cfg.Protocol = observed
+		if e.cfg.Port == 0 {
+			e.cfg.Port = config.DefaultPort(observed)
+		}
 	}
 	e.mu.Unlock()
 }

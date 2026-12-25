@@ -32,14 +32,15 @@ import (
 
 // Options configures a daemon process.
 type Options struct {
-	StateDir      string
-	Socket        string
-	Logger        *slog.Logger
-	Version       string
-	MaxJobs       int
-	WebListen     string
-	WebPublicRead bool
-	MetricsListen string
+	StateDir           string
+	Socket             string
+	Logger             *slog.Logger
+	Version            string
+	MaxJobs            int
+	MaxHostConnections int
+	WebListen          string
+	WebPublicRead      bool
+	MetricsListen      string
 }
 
 // Run serves the control socket until ctx is canceled, then lets active
@@ -51,6 +52,9 @@ func Run(ctx context.Context, opt Options) error {
 	}
 	if opt.MaxJobs < 1 {
 		opt.MaxJobs = 2
+	}
+	if opt.MaxHostConnections < 1 {
+		opt.MaxHostConnections = 6
 	}
 	if opt.Version == "" {
 		opt.Version = "dev"
@@ -125,7 +129,7 @@ func Run(ctx context.Context, opt Options) error {
 		}()
 		metricsErr = ch
 	}
-	opt.Logger.Info("daemon listening", "socket", server.Path(), "state", opt.StateDir, "max_jobs", opt.MaxJobs)
+	opt.Logger.Info("daemon listening", "socket", server.Path(), "state", opt.StateDir, "max_jobs", opt.MaxJobs, "max_host_connections", opt.MaxHostConnections)
 	if webServer != nil {
 		opt.Logger.Info("web dashboard listening", "address", webServer.Address(), "token_file", webServer.TokenPath(), "public_read", opt.WebPublicRead)
 	}
@@ -189,6 +193,15 @@ type manager struct {
 	canceled map[string]struct{}
 	stopping bool
 	wg       sync.WaitGroup
+
+	maxHost  int
+	hostUsed map[string]int
+	reserved map[string]hostReservation
+}
+
+type hostReservation struct {
+	host  string
+	slots int
 }
 
 func newManager(store *job.Store, eventLog *events.Log, hookStore *webhook.Store, opt Options) *manager {
@@ -202,8 +215,11 @@ func newManager(store *job.Store, eventLog *events.Log, hookStore *webhook.Store
 		stateDir:  opt.StateDir,
 		startedAt: time.Now().UTC(),
 		max:       opt.MaxJobs,
+		maxHost:   opt.MaxHostConnections,
 		running:   map[string]context.CancelFunc{},
 		canceled:  map[string]struct{}{},
+		hostUsed:  map[string]int{},
+		reserved:  map[string]hostReservation{},
 	}
 	m.cond = sync.NewCond(&m.mu)
 	metrics.SetJobLimit(opt.MaxJobs)
@@ -280,6 +296,7 @@ func (m *manager) dispatch(ctx context.Context) {
 			defer m.wg.Done()
 			defer func() {
 				m.mu.Lock()
+				m.releaseHostLocked(id)
 				m.active--
 				m.publishLocked()
 				m.cond.Broadcast()
@@ -298,14 +315,61 @@ func (m *manager) next(ctx context.Context) (string, bool) {
 			return "", false
 		}
 		if m.active < m.max && len(m.queue) > 0 {
-			id := m.queue[0].id
-			m.queue = m.queue[1:]
-			m.active++
-			m.publishLocked()
-			return id, true
+			if id, ok := m.pickLocked(); ok {
+				m.active++
+				m.publishLocked()
+				return id, true
+			}
 		}
 		m.cond.Wait()
 	}
+}
+
+func (m *manager) pickLocked() (string, bool) {
+	for i, item := range m.queue {
+		rec, err := m.store.Get(item.id)
+		if err != nil {
+			m.queue = append(m.queue[:i], m.queue[i+1:]...)
+			return m.pickLocked()
+		}
+		host := hostKey(rec.Config)
+		slots := jobSlots(rec.Config, m.maxHost)
+		if m.maxHost > 0 && m.hostUsed[host]+slots > m.maxHost {
+			continue
+		}
+		m.queue = append(m.queue[:i], m.queue[i+1:]...)
+		m.hostUsed[host] += slots
+		m.reserved[item.id] = hostReservation{host: host, slots: slots}
+		return item.id, true
+	}
+	return "", false
+}
+
+func (m *manager) releaseHostLocked(id string) {
+	held, ok := m.reserved[id]
+	if !ok {
+		return
+	}
+	delete(m.reserved, id)
+	m.hostUsed[held.host] -= held.slots
+	if m.hostUsed[held.host] <= 0 {
+		delete(m.hostUsed, held.host)
+	}
+}
+
+func hostKey(cfg config.Config) string {
+	return strings.ToLower(strings.TrimSpace(cfg.Host))
+}
+
+func jobSlots(cfg config.Config, cap int) int {
+	slots := cfg.Concurrency
+	if slots < 1 {
+		slots = 1
+	}
+	if cap > 0 && slots > cap {
+		slots = cap
+	}
+	return slots
 }
 
 func (m *manager) execute(parent context.Context, id string) {
@@ -343,6 +407,13 @@ func (m *manager) execute(parent context.Context, id string) {
 		m.observeJob(id, "failed", started)
 		return
 	}
+	if m.maxHost > 0 && rec.Config.Concurrency > m.maxHost {
+		m.log.Info("lowering concurrency to the host connection cap", "job", id, "host", rec.Config.Host, "concurrency", rec.Config.Concurrency, "cap", m.maxHost)
+		rec.Config.Concurrency = m.maxHost
+		if rec.Config.LargeConcurrency > rec.Config.Concurrency {
+			rec.Config.LargeConcurrency = rec.Config.Concurrency
+		}
+	}
 	now := time.Now().UTC()
 	if updated, err := m.store.Update(id, func(rec *job.Record) {
 		rec.State = job.StateRunning
@@ -366,14 +437,9 @@ func (m *manager) execute(parent context.Context, id string) {
 		JobID:      rec.ID,
 		ExternalID: rec.ExternalID,
 		Logger:     logger,
+		Resolve:    dialer.ResolveProtocol,
 		Dial: func(ctx context.Context, cfg config.Config) (remote.Session, error) {
 			return dialer.Dial(ctx, cfg, logger)
-		},
-		Sum: func(ctx context.Context, cfg config.Config) (remote.Checksummer, error) {
-			if cfg.Checksum == config.ChecksumOff {
-				return nil, nil
-			}
-			return dialer.Checksummer(ctx, cfg, logger)
 		},
 		OnProgress: func(snap transfer.Snapshot) {
 			if snap.Phase == "downloading" && time.Since(lastProgress) < time.Second && snap.FilesDone == lastDone {

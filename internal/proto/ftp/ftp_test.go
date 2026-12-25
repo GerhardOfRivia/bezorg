@@ -73,9 +73,6 @@ func TestFTPDownloadResumeKeepaliveAndChecksum(t *testing.T) {
 		Dial: func(ctx context.Context, cfg config.Config) (remote.Session, error) {
 			return Dial(ctx, cfg, logger)
 		},
-		Sum: func(ctx context.Context, cfg config.Config) (remote.Checksummer, error) {
-			return NewChecksummer(ctx, cfg, logger)
-		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -102,6 +99,9 @@ func TestFTPDownloadResumeKeepaliveAndChecksum(t *testing.T) {
 	}
 	if srv.Noops.Load() == 0 {
 		t.Fatal("expected a keepalive NOOP during the slow transfer")
+	}
+	if got := srv.Logins.Load(); got > 3 {
+		t.Fatalf("logins = %d, want listing plus at most two worker sessions", got)
 	}
 }
 
@@ -147,5 +147,53 @@ func TestFTPLoginLimitIsRetried(t *testing.T) {
 	}
 	if result.FilesDone != 1 {
 		t.Fatalf("result = %+v", result)
+	}
+}
+
+func TestFTPLogin530IsRetried(t *testing.T) {
+	srv, err := ftptest.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	srv.Put("/srv/a.txt", []byte("ok"))
+	srv.FailLogin530.Store(2)
+
+	cfg := config.Defaults()
+	host, portText, _ := net.SplitHostPort(srv.Addr)
+	port, _ := strconv.Atoi(portText)
+	cfg.Host = host
+	cfg.Port = port
+	cfg.Protocol = config.ProtocolFTP
+	cfg.User = srv.User
+	cfg.Password = srv.Password
+	cfg.Remote = "/srv"
+	cfg.Local = t.TempDir()
+	cfg.Checksum = config.ChecksumOff
+	cfg.Concurrency = 1
+	cfg.Retries = 4
+	cfg.RetryBase = config.Duration(10 * time.Millisecond)
+	cfg.RetryMax = config.Duration(50 * time.Millisecond)
+	cfg.ConnectTimeout = config.Duration(2 * time.Second)
+	cfg.CommandTimeout = config.Duration(2 * time.Second)
+	cfg.StallTimeout = config.Duration(2 * time.Second)
+	cfg.Keepalive = 0
+
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	result, err := transfer.Run(context.Background(), transfer.Request{
+		Config: cfg,
+		Logger: logger,
+		Dial: func(ctx context.Context, cfg config.Config) (remote.Session, error) {
+			return Dial(ctx, cfg, logger)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.FilesDone != 1 {
+		t.Fatalf("result = %+v", result)
+	}
+	if srv.Logins.Load() < 1 {
+		t.Fatal("expected a successful login after the 530 retries")
 	}
 }

@@ -108,6 +108,7 @@ func RunDaemon(args []string, stdout, stderr io.Writer, version string) int {
 	logLevel := fs.String("log-level", "info", "debug, info, warn, or error")
 	logFormat := fs.String("log-format", "text", "text or json")
 	maxJobs := fs.Int("max-jobs", 2, "maximum downloads running at once")
+	maxHost := fs.Int("max-host-connections", 6, "maximum FTP/SFTP connections to one host across jobs")
 	webListen := fs.String("web-listen", strings.TrimSpace(os.Getenv("BEZORG_WEB_LISTEN")), "loopback or wildcard address for the embedded dashboard (for example 127.0.0.1:8080); empty disables it")
 	metricsListen := fs.String("metrics-listen", metrics.FromEnv(), metrics.ListenHelp)
 	if err := fs.Parse(args); err != nil {
@@ -133,14 +134,15 @@ func RunDaemon(args []string, stdout, stderr io.Writer, version string) int {
 	ctx, cancel := signalContext(context.Background())
 	defer cancel()
 	err = daemon.Run(ctx, daemon.Options{
-		StateDir:      paths.StateDir(*state),
-		Socket:        paths.Socket(*socket),
-		Logger:        logger,
-		Version:       version,
-		MaxJobs:       *maxJobs,
-		WebListen:     strings.TrimSpace(*webListen),
-		WebPublicRead: publicRead,
-		MetricsListen: strings.TrimSpace(*metricsListen),
+		StateDir:           paths.StateDir(*state),
+		Socket:             paths.Socket(*socket),
+		Logger:             logger,
+		Version:            version,
+		MaxJobs:            *maxJobs,
+		MaxHostConnections: *maxHost,
+		WebListen:          strings.TrimSpace(*webListen),
+		WebPublicRead:      publicRead,
+		MetricsListen:      strings.TrimSpace(*metricsListen),
 	})
 	if err == nil || errors.Is(err, context.Canceled) {
 		return exitOK
@@ -173,16 +175,11 @@ func runForeground(args []string, stdout, stderr io.Writer) int {
 	}
 	defer stopMetrics()
 	result, err := transfer.Run(ctx, transfer.Request{
-		Config: cfg,
-		Logger: logger,
+		Config:  cfg,
+		Logger:  logger,
+		Resolve: dialer.ResolveProtocol,
 		Dial: func(ctx context.Context, cfg config.Config) (remote.Session, error) {
 			return dialer.Dial(ctx, cfg, logger)
-		},
-		Sum: func(ctx context.Context, cfg config.Config) (remote.Checksummer, error) {
-			if cfg.Checksum == config.ChecksumOff {
-				return nil, nil
-			}
-			return dialer.Checksummer(ctx, cfg, logger)
 		},
 	})
 	printResult(stdout, result)
@@ -807,7 +804,7 @@ const jobsUsage = `usage: bezorg jobs [--socket path] [--external-id id]
 const daemonUsage = `bezorgd runs downloads in the background.
 
 Usage:
-  bezorgd [--socket path] [--state-dir path] [--log-level level] [--log-format text|json] [--max-jobs n] [--web-listen host:port] [--metrics-listen host:port]
+  bezorgd [--socket path] [--state-dir path] [--log-level level] [--log-format text|json] [--max-jobs n] [--max-host-connections n] [--web-listen host:port] [--metrics-listen host:port]
 
 Jobs are submitted with bezorg fetch. On startup, queued, running, and
 interrupted jobs resume from the partial files already on disk.

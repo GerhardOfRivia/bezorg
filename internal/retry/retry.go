@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/textproto"
 	"os"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -66,11 +67,13 @@ func Classify(err error) Kind {
 	var tp *textproto.Error
 	if errors.As(err, &tp) {
 		switch tp.Code {
-		case 421:
+		case 421, 530:
+			// Shared FTP hosts often answer a session cap with 530, including
+			// a generic "login incorrect". Retry with a new connection.
 			return KindLimit
 		case 425, 426, 450, 451, 452:
 			return KindTransient
-		case 500, 501, 502, 503, 530, 532, 533, 534, 550, 551, 552, 553:
+		case 500, 501, 502, 503, 532, 533, 534, 550, 551, 552, 553:
 			return KindFatal
 		default:
 			if tp.Code >= 400 && tp.Code < 500 {
@@ -91,7 +94,12 @@ func Classify(err error) Kind {
 	switch {
 	case strings.Contains(msg, "too many connections"),
 		strings.Contains(msg, "too many users"),
-		strings.Contains(msg, "connection limit"):
+		strings.Contains(msg, "connection limit"),
+		strings.Contains(msg, "maximum number of"),
+		strings.Contains(msg, "already connected"),
+		strings.Contains(msg, "not logged in"),
+		hasFTPStatus(msg, 421),
+		hasFTPStatus(msg, 530):
 		return KindLimit
 	case strings.Contains(msg, "connection reset"),
 		strings.Contains(msg, "broken pipe"),
@@ -134,13 +142,42 @@ func Transient(err error) bool {
 
 func isLimit(err error) bool {
 	var tp *textproto.Error
-	if errors.As(err, &tp) && tp.Code == 421 {
+	if errors.As(err, &tp) && (tp.Code == 421 || tp.Code == 530) {
 		return true
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "too many connections") ||
 		strings.Contains(msg, "too many users") ||
-		strings.Contains(msg, "connection limit")
+		strings.Contains(msg, "connection limit") ||
+		strings.Contains(msg, "maximum number of") ||
+		strings.Contains(msg, "already connected") ||
+		strings.Contains(msg, "not logged in") ||
+		hasFTPStatus(msg, 421) ||
+		hasFTPStatus(msg, 530)
+}
+
+// hasFTPStatus reports whether msg contains an FTP reply code as a reply token,
+// not as digits inside a path.
+func hasFTPStatus(msg string, code int) bool {
+	token := strconv.Itoa(code)
+	for i := 0; i+len(token) <= len(msg); i++ {
+		if msg[i:i+len(token)] != token {
+			continue
+		}
+		if i > 0 {
+			switch msg[i-1] {
+			case ' ', ':', '"', '\n', '\t':
+			default:
+				continue
+			}
+		}
+		end := i + len(token)
+		if end < len(msg) && msg[end] >= '0' && msg[end] <= '9' {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func isNet(err error) bool {
