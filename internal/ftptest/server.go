@@ -33,13 +33,14 @@ type Server struct {
 	// ChunkDelay pauses between data chunks so clients can send NOOP.
 	ChunkDelay time.Duration
 
-	ln    net.Listener
-	mu    sync.Mutex
-	files map[string][]byte
-	rests []int64
-	conns map[net.Conn]struct{}
-	done  chan struct{}
-	wg    sync.WaitGroup
+	ln     net.Listener
+	mu     sync.Mutex
+	files  map[string][]byte
+	mtimes map[string]time.Time
+	rests  []int64
+	conns  map[net.Conn]struct{}
+	done   chan struct{}
+	wg     sync.WaitGroup
 }
 
 // Start listens and serves until Close.
@@ -54,6 +55,7 @@ func Start() (*Server, error) {
 		Password: "pass",
 		ln:       ln,
 		files:    map[string][]byte{},
+		mtimes:   map[string]time.Time{},
 		conns:    map[net.Conn]struct{}{},
 		done:     make(chan struct{}),
 	}
@@ -92,11 +94,21 @@ func (s *Server) Close() error {
 	return err
 }
 
+// defaultModTime is the listing timestamp when SetModTime was not called.
+var defaultModTime = time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
+
 // Put stores a file at an absolute FTP path.
 func (s *Server) Put(path string, data []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.files[clean(path)] = append([]byte(nil), data...)
+}
+
+// SetModTime records the listing and MDTM timestamp for path.
+func (s *Server) SetModTime(path string, mod time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mtimes[clean(path)] = mod.UTC()
 }
 
 // RESTOffsets returns REST offsets observed by RETR.
@@ -181,7 +193,7 @@ func (c *ctrl) command(line string) error {
 		return c.write("230 logged in")
 	case "FEAT":
 		c.w.mu.Lock()
-		_, err := io.WriteString(c.w.w, "211-Features:\r\n MLST type*;size*;modify*;\r\n UTF8\r\n SIZE\r\n HASH SHA-1*;SHA-256*;MD5*\r\n211 End\r\n")
+		_, err := io.WriteString(c.w.w, "211-Features:\r\n MLST type*;size*;modify*;\r\n UTF8\r\n SIZE\r\n MDTM\r\n HASH SHA-1*;SHA-256*;MD5*\r\n211 End\r\n")
 		if err == nil {
 			err = c.w.w.Flush()
 		}
@@ -211,6 +223,12 @@ func (c *ctrl) command(line string) error {
 			return c.write("550 not found")
 		}
 		return c.write(fmt.Sprintf("213 %d", len(data)))
+	case "MDTM":
+		path := c.resolve(arg)
+		if _, ok := c.s.file(path); !ok {
+			return c.write("550 not found")
+		}
+		return c.write("213 " + c.s.modTime(path).UTC().Format("20060102150405"))
 	case "REST":
 		n, err := strconv.ParseInt(arg, 10, 64)
 		if err != nil || n < 0 {
@@ -330,7 +348,8 @@ func (c *ctrl) listing(dir string) []byte {
 		if entry.dir {
 			kind = "dir"
 		}
-		fmt.Fprintf(&b, "type=%s;size=%d;modify=20261117120000; %s\r\n", kind, entry.size, entry.name)
+		modify := entry.mod.UTC().Format("20060102150405")
+		fmt.Fprintf(&b, "type=%s;size=%d;modify=%s; %s\r\n", kind, entry.size, modify, entry.name)
 	}
 	return []byte(b.String())
 }
@@ -353,6 +372,7 @@ type entry struct {
 	name string
 	size int64
 	dir  bool
+	mod  time.Time
 }
 
 func (s *Server) file(path string) ([]byte, bool) {
@@ -412,12 +432,25 @@ func (s *Server) list(dir string) []entry {
 		if rest == "" {
 			continue
 		}
-		out = append(out, entry{name: rest, size: int64(len(data))})
+		out = append(out, entry{name: rest, size: int64(len(data)), mod: s.modTimeLocked(name)})
 	}
 	for name := range dirs {
-		out = append(out, entry{name: name, dir: true})
+		out = append(out, entry{name: name, dir: true, mod: defaultModTime})
 	}
 	return out
+}
+
+func (s *Server) modTime(path string) time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.modTimeLocked(clean(path))
+}
+
+func (s *Server) modTimeLocked(path string) time.Time {
+	if mod, ok := s.mtimes[path]; ok && !mod.IsZero() {
+		return mod
+	}
+	return defaultModTime
 }
 
 func clean(path string) string {

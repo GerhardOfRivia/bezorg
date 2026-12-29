@@ -120,9 +120,10 @@ func (c *Client) List(ctx context.Context, remotePath string) (remote.Listing, e
 		return remote.Listing{
 			RootIsFile: true,
 			Files: []remote.File{{
-				Rel:    path.Base(remotePath),
-				Remote: remotePath,
-				Size:   info.Size(),
+				Rel:     path.Base(remotePath),
+				Remote:  remotePath,
+				Size:    info.Size(),
+				ModTime: info.ModTime(),
 			}},
 		}, nil
 	}
@@ -167,7 +168,7 @@ func (c *Client) walk(ctx context.Context, dir, prefix string, files *[]remote.F
 			}
 			continue
 		}
-		*files = append(*files, remote.File{Rel: rel, Remote: remotePath, Size: entry.Size()})
+		*files = append(*files, remote.File{Rel: rel, Remote: remotePath, Size: entry.Size(), ModTime: entry.ModTime()})
 	}
 	return nil
 }

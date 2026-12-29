@@ -63,6 +63,20 @@ func TestExternalIDFlagIsValidated(t *testing.T) {
 	}
 }
 
+func TestOrderFlagIsValidated(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"run", "-h"}, &stdout, &stderr, "test")
+	if code != exitOK || !strings.Contains(stderr.String(), "-order") {
+		t.Fatalf("run help code %d stderr %s", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = Run([]string{"run", "--order", "name", "--host", "example.test", "--remote", "/drop", "--local", t.TempDir(), "--password", "secret"}, &stdout, &stderr, "test")
+	if code != exitUsage || !strings.Contains(stderr.String(), "order") {
+		t.Fatalf("code %d stderr %s", code, stderr.String())
+	}
+}
+
 func TestParseRate(t *testing.T) {
 	got, err := parseRate("2M")
 	if err != nil || got != 2*1024*1024 {

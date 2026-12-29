@@ -5,6 +5,7 @@ package remote
 import (
 	"context"
 	"io"
+	"time"
 )
 
 // File is one remote object to mirror under the local destination.
@@ -15,6 +16,8 @@ type File struct {
 	Remote string `json:"remote"`
 	// Size is the remote length in bytes. Values below zero mean unknown.
 	Size int64 `json:"size"`
+	// ModTime is the remote modification time. The zero value means unknown.
+	ModTime time.Time `json:"mod_time,omitempty"`
 	// Local, when set, is an absolute or cwd-relative file path that replaces
 	// the usual local-root join. Used for a single remote file saved under an
 	// explicit filename.

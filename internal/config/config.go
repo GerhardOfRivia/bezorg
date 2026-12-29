@@ -30,6 +30,13 @@ const (
 	AlgoSHA1   = "sha1"
 	AlgoSHA256 = "sha256"
 
+	// OrderListed keeps the remote walk order and the mixed-lane scheduler.
+	OrderListed   = "listed"
+	OrderNewest   = "newest"
+	OrderOldest   = "oldest"
+	OrderLargest  = "largest"
+	OrderSmallest = "smallest"
+
 	tempSuffixDefault = ".bezorg-partial"
 
 	// DefaultDoneSuffix is the completion-manifest suffix when the job, the
@@ -111,6 +118,10 @@ type Config struct {
 	LargeConcurrency int   `json:"large_concurrency" yaml:"large_concurrency"`
 	LargeMinBytes    int64 `json:"large_min_bytes" yaml:"large_min_bytes"`
 
+	// Order is the download start order: listed, newest, oldest, largest, or
+	// smallest. Empty means listed.
+	Order string `json:"order,omitempty" yaml:"order,omitempty"`
+
 	ConnectTimeout    Duration `json:"connect_timeout" yaml:"connect_timeout"`
 	StallTimeout      Duration `json:"stall_timeout" yaml:"stall_timeout"`
 	Keepalive         Duration `json:"keepalive" yaml:"keepalive"`
@@ -159,6 +170,7 @@ func Defaults() Config {
 		Concurrency:       6,
 		LargeConcurrency:  0,
 		LargeMinBytes:     64 << 20,
+		Order:             OrderListed,
 		ConnectTimeout:    Duration(30 * time.Second),
 		StallTimeout:      Duration(2 * time.Minute),
 		Keepalive:         Duration(45 * time.Second),
@@ -201,6 +213,7 @@ func Validate(cfg Config) (Config, error) {
 	cfg.Protocol = strings.ToLower(strings.TrimSpace(cfg.Protocol))
 	cfg.Checksum = strings.ToLower(strings.TrimSpace(cfg.Checksum))
 	cfg.ChecksumAlgo = strings.ToLower(strings.TrimSpace(cfg.ChecksumAlgo))
+	cfg.Order = strings.ToLower(strings.TrimSpace(cfg.Order))
 	cfg.LogLevel = strings.ToLower(strings.TrimSpace(cfg.LogLevel))
 	cfg.LogFormat = strings.ToLower(strings.TrimSpace(cfg.LogFormat))
 	cfg.Host = strings.TrimSpace(cfg.Host)
@@ -265,6 +278,14 @@ func Validate(cfg Config) (Config, error) {
 	}
 	if cfg.LargeMinBytes < 1 {
 		return Config{}, errors.New("config: large_min_bytes must be positive")
+	}
+	if cfg.Order == "" {
+		cfg.Order = OrderListed
+	}
+	switch cfg.Order {
+	case OrderListed, OrderNewest, OrderOldest, OrderLargest, OrderSmallest:
+	default:
+		return Config{}, fmt.Errorf("config: order %q is not listed, newest, oldest, largest, or smallest", cfg.Order)
 	}
 	if cfg.ConnectTimeout.Std() <= 0 || cfg.StallTimeout.Std() <= 0 || cfg.CommandTimeout.Std() <= 0 {
 		return Config{}, errors.New("config: connect, stall, and command timeouts must be positive")
@@ -432,6 +453,7 @@ func (cfg *Config) expandEnv() {
 	cfg.ExternalID = expand(cfg.ExternalID)
 	cfg.Checksum = expand(cfg.Checksum)
 	cfg.ChecksumAlgo = expand(cfg.ChecksumAlgo)
+	cfg.Order = expand(cfg.Order)
 	cfg.LogLevel = expand(cfg.LogLevel)
 	cfg.LogFormat = expand(cfg.LogFormat)
 }

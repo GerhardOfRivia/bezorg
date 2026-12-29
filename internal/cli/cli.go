@@ -473,6 +473,7 @@ func newJobFlagSet(name string, stderr io.Writer, usage string) *flag.FlagSet {
 	fs.Int("concurrency", 0, "simultaneous connections (default 6)")
 	fs.Int("large-concurrency", 0, "simultaneous large streams (default 2)")
 	fs.Int64("large-min-bytes", 0, "size threshold for the large-file lane")
+	fs.String("order", "", "download start order: listed, newest, oldest, largest, or smallest")
 	fs.Duration("connect-timeout", 0, "TCP and login timeout")
 	fs.Duration("stall-timeout", 0, "abort a transfer that stops sending data")
 	fs.Duration("keepalive", 0, "NOOP or SSH keepalive interval (0 uses the config default)")
@@ -563,6 +564,8 @@ func applyFlags(cfg *config.Config, fs *flag.FlagSet) error {
 			cfg.LargeConcurrency, _ = strconv.Atoi(f.Value.String())
 		case "large-min-bytes":
 			cfg.LargeMinBytes, _ = strconv.ParseInt(f.Value.String(), 10, 64)
+		case "order":
+			cfg.Order = f.Value.String()
 		case "connect-timeout":
 			cfg.ConnectTimeout = mustDuration(f.Value.String())
 		case "stall-timeout":

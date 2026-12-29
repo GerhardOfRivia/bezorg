@@ -52,3 +52,55 @@ func TestQueuePrefersSmallLaneWhileLargeIsCapped(t *testing.T) {
 		t.Fatalf("started %d files, want 4", len(got))
 	}
 }
+
+func TestOrderedQueueStartsInOrderAndHonorsLargeCap(t *testing.T) {
+	files := []remoteFile{
+		{rel: "L1", size: 100, large: true},
+		{rel: "L2", size: 90, large: true},
+		{rel: "S1", size: 1},
+		{rel: "S2", size: 1},
+	}
+	q := newOrderedWorkQueue(files, 4, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	first, ok := q.Pop(ctx)
+	if !ok || first.rel != "L1" {
+		t.Fatalf("first = %+v ok=%v", first, ok)
+	}
+	second, ok := q.Pop(ctx)
+	if !ok || second.rel != "S1" {
+		t.Fatalf("second = %+v ok=%v, want S1 while L2 waits on the large cap", second, ok)
+	}
+	third, ok := q.Pop(ctx)
+	if !ok || third.rel != "S2" {
+		t.Fatalf("third = %+v ok=%v", third, ok)
+	}
+
+	done := make(chan remoteFile, 1)
+	go func() {
+		file, popped := q.Pop(ctx)
+		if popped {
+			done <- file
+		}
+		close(done)
+	}()
+	select {
+	case file := <-done:
+		t.Fatalf("started %s before a large slot was free", file.rel)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	q.Done(true)
+	select {
+	case file := <-done:
+		if file.rel != "L2" {
+			t.Fatalf("after large slot freed, got %s", file.rel)
+		}
+	case <-ctx.Done():
+		t.Fatal("L2 did not start after the large slot was freed")
+	}
+	q.Done(false)
+	q.Done(false)
+	q.Done(true)
+}

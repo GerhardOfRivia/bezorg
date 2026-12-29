@@ -3,6 +3,7 @@ package transfer
 import (
 	"context"
 	"sync"
+	"time"
 )
 
 type queuedFile struct {
@@ -12,11 +13,12 @@ type queuedFile struct {
 
 // remoteFile is the engine's view of one listing entry.
 type remoteFile struct {
-	rel    string
-	remote string
-	local  string
-	size   int64
-	large  bool
+	rel     string
+	remote  string
+	local   string
+	size    int64
+	modTime time.Time
+	large   bool
 }
 
 // workQueue hands workers a mix of small and large files.
@@ -27,6 +29,8 @@ type workQueue struct {
 	cond        *sync.Cond
 	small       []remoteFile
 	large       []remoteFile
+	ordered     []remoteFile
+	sorted      bool
 	smallActive int
 	largeActive int
 	maxLarge    int
@@ -35,7 +39,17 @@ type workQueue struct {
 }
 
 func newWorkQueue(files []remoteFile, workers, maxLarge int) *workQueue {
-	q := &workQueue{workers: workers, maxLarge: maxLarge}
+	return newQueue(files, workers, maxLarge, false)
+}
+
+// newOrderedWorkQueue starts files in slice order. A large file is skipped
+// only while the large-file cap is full, so later eligible files can start.
+func newOrderedWorkQueue(files []remoteFile, workers, maxLarge int) *workQueue {
+	return newQueue(files, workers, maxLarge, true)
+}
+
+func newQueue(files []remoteFile, workers, maxLarge int, sorted bool) *workQueue {
+	q := &workQueue{workers: workers, maxLarge: maxLarge, sorted: sorted}
 	if q.maxLarge < 1 {
 		q.maxLarge = 1
 	}
@@ -43,6 +57,10 @@ func newWorkQueue(files []remoteFile, workers, maxLarge int) *workQueue {
 		q.maxLarge = workers
 	}
 	q.cond = sync.NewCond(&q.mu)
+	if sorted {
+		q.ordered = append([]remoteFile(nil), files...)
+		return q
+	}
 	for _, file := range files {
 		if file.large {
 			q.large = append(q.large, file)
@@ -64,14 +82,24 @@ func (q *workQueue) Pop(ctx context.Context) (remoteFile, bool) {
 		if ok {
 			return file, true
 		}
-		if len(q.small) == 0 && len(q.large) == 0 {
+		if q.emptyLocked() {
 			return remoteFile{}, false
 		}
 		q.cond.Wait()
 	}
 }
 
+func (q *workQueue) emptyLocked() bool {
+	if q.sorted {
+		return len(q.ordered) == 0
+	}
+	return len(q.small) == 0 && len(q.large) == 0
+}
+
 func (q *workQueue) pickLocked() (remoteFile, bool) {
+	if q.sorted {
+		return q.pickOrderedLocked()
+	}
 	smallBudget := q.workers - q.maxLarge
 	if smallBudget < 0 {
 		smallBudget = 0
@@ -88,6 +116,22 @@ func (q *workQueue) pickLocked() (remoteFile, bool) {
 	default:
 		return remoteFile{}, false
 	}
+}
+
+func (q *workQueue) pickOrderedLocked() (remoteFile, bool) {
+	for i, file := range q.ordered {
+		if file.large && q.largeActive >= q.maxLarge {
+			continue
+		}
+		q.ordered = append(q.ordered[:i], q.ordered[i+1:]...)
+		if file.large {
+			q.largeActive++
+		} else {
+			q.smallActive++
+		}
+		return file, true
+	}
+	return remoteFile{}, false
 }
 
 func (q *workQueue) popSmall() remoteFile {
@@ -128,6 +172,20 @@ func (q *workQueue) wake() {
 func (q *workQueue) depth() (small, large int) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	return q.depthLocked()
+}
+
+func (q *workQueue) depthLocked() (small, large int) {
+	if q.sorted {
+		for _, file := range q.ordered {
+			if file.large {
+				large++
+			} else {
+				small++
+			}
+		}
+		return small, large
+	}
 	return len(q.small), len(q.large)
 }
 
@@ -135,9 +193,10 @@ func (q *workQueue) depth() (small, large int) {
 func (q *workQueue) drain() (small, large int) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	small, large = len(q.small), len(q.large)
+	small, large = q.depthLocked()
 	q.small = nil
 	q.large = nil
+	q.ordered = nil
 	q.closed = true
 	q.cond.Broadcast()
 	return small, large

@@ -110,6 +110,72 @@ func TestSFTPDownloadAndResume(t *testing.T) {
 	}
 }
 
+func TestSFTPListIncludesModTime(t *testing.T) {
+	src := t.TempDir()
+	older := time.Date(2026, 11, 16, 8, 0, 0, 0, time.UTC)
+	newer := time.Date(2026, 11, 18, 9, 30, 0, 0, time.UTC)
+	oldPath := filepath.Join(src, "old.txt")
+	newPath := filepath.Join(src, "new.txt")
+	if err := os.WriteFile(oldPath, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newPath, []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(oldPath, older, older); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(newPath, newer, newer); err != nil {
+		t.Fatal(err)
+	}
+
+	addr, stop := serveSSH(t, "user", "secret")
+	defer stop()
+	host, portText, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, _ := strconv.Atoi(portText)
+	cfg := config.Defaults()
+	cfg.Protocol = config.ProtocolSFTP
+	cfg.Host = host
+	cfg.Port = port
+	cfg.User = "user"
+	cfg.Password = "secret"
+	cfg.Insecure = true
+	cfg.Remote = src
+	cfg.ConnectTimeout = config.Duration(3 * time.Second)
+	cfg.CommandTimeout = config.Duration(3 * time.Second)
+	cfg.Keepalive = config.Duration(time.Hour)
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	client, err := Dial(context.Background(), cfg, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	listing, err := client.List(context.Background(), cfg.Remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]time.Time{}
+	for _, file := range listing.Files {
+		got[filepath.Base(file.Rel)] = file.ModTime.UTC()
+	}
+	if got["old.txt"].Unix() != older.Unix() || got["new.txt"].Unix() != newer.Unix() {
+		t.Fatalf("directory times = %v", got)
+	}
+
+	single, err := client.List(context.Background(), newPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(single.Files) != 1 || single.Files[0].ModTime.UTC().Unix() != newer.Unix() {
+		t.Fatalf("single file = %+v", single.Files)
+	}
+}
+
 type remoteSize struct {
 	path string
 	size int64

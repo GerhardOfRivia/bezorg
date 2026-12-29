@@ -3,6 +3,7 @@ package ftp
 import (
 	"bytes"
 	"context"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -195,5 +196,62 @@ func TestFTPLogin530IsRetried(t *testing.T) {
 	}
 	if srv.Logins.Load() < 1 {
 		t.Fatal("expected a successful login after the 530 retries")
+	}
+}
+
+func TestFTPListIncludesModTime(t *testing.T) {
+	srv, err := ftptest.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	older := time.Date(2026, 11, 16, 8, 0, 0, 0, time.UTC)
+	newer := time.Date(2026, 11, 18, 9, 30, 0, 0, time.UTC)
+	srv.Put("/srv/old.txt", []byte("old"))
+	srv.Put("/srv/new.txt", []byte("new"))
+	srv.SetModTime("/srv/old.txt", older)
+	srv.SetModTime("/srv/new.txt", newer)
+
+	cfg := config.Defaults()
+	host, portText, err := net.SplitHostPort(srv.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, _ := strconv.Atoi(portText)
+	cfg.Host = host
+	cfg.Port = port
+	cfg.Protocol = config.ProtocolFTP
+	cfg.User = srv.User
+	cfg.Password = srv.Password
+	cfg.Remote = "/srv"
+	cfg.ConnectTimeout = config.Duration(2 * time.Second)
+	cfg.CommandTimeout = config.Duration(2 * time.Second)
+	cfg.Keepalive = 0
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	client, err := Dial(context.Background(), cfg, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	listing, err := client.List(context.Background(), "/srv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]time.Time{}
+	for _, file := range listing.Files {
+		got[file.Rel] = file.ModTime.UTC()
+	}
+	if !got["old.txt"].Equal(older) || !got["new.txt"].Equal(newer) {
+		t.Fatalf("directory times = %v", got)
+	}
+
+	single, err := client.List(context.Background(), "/srv/new.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(single.Files) != 1 || !single.Files[0].ModTime.UTC().Equal(newer) {
+		t.Fatalf("single file = %+v", single.Files)
 	}
 }

@@ -23,7 +23,9 @@ import (
 type mem struct {
 	mu         sync.Mutex
 	files      map[string][]byte
+	times      map[string]time.Time
 	opens      []int64
+	opened     []string
 	failDial   int
 	release    chan struct{}
 	started    chan struct{}
@@ -48,7 +50,7 @@ func (s *memSession) List(context.Context, string) (remote.Listing, error) {
 	defer s.mem.mu.Unlock()
 	var files []remote.File
 	for path, data := range s.mem.files {
-		files = append(files, remote.File{Rel: path, Remote: "/" + path, Size: int64(len(data))})
+		files = append(files, remote.File{Rel: path, Remote: "/" + path, Size: int64(len(data)), ModTime: s.mem.times[path]})
 	}
 	return remote.Listing{Files: files, RootIsFile: s.mem.rootIsFile}, nil
 }
@@ -56,6 +58,7 @@ func (s *memSession) List(context.Context, string) (remote.Listing, error) {
 func (s *memSession) OpenAt(_ context.Context, remotePath string, offset int64) (io.ReadCloser, error) {
 	s.mem.mu.Lock()
 	s.mem.opens = append(s.mem.opens, offset)
+	s.mem.opened = append(s.mem.opened, remotePath[1:])
 	data := append([]byte(nil), s.mem.files[remotePath[1:]]...)
 	block := s.mem.block != "" && remotePath[1:] == s.mem.block
 	s.mem.mu.Unlock()
@@ -374,6 +377,44 @@ func mustRead(t *testing.T, path string) []byte {
 		t.Fatal(err)
 	}
 	return body
+}
+
+func TestEngineStartsFilesInChosenOrder(t *testing.T) {
+	older := time.Date(2026, 11, 16, 8, 0, 0, 0, time.UTC)
+	newer := time.Date(2026, 11, 18, 9, 0, 0, 0, time.UTC)
+	store := &mem{
+		files: map[string][]byte{
+			"small.txt": []byte("s"),
+			"mid.txt":   []byte("mm"),
+			"large.bin": []byte("llllllll"),
+		},
+		times: map[string]time.Time{
+			"small.txt": older,
+			"mid.txt":   newer,
+			"large.bin": older.Add(time.Hour),
+		},
+	}
+
+	cfg := testConfig(t)
+	cfg.Concurrency = 1
+	cfg.Order = config.OrderLargest
+	if _, err := Run(context.Background(), Request{Config: cfg, Dial: store.dial}); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(store.opened, ","); got != "large.bin,mid.txt,small.txt" {
+		t.Fatalf("largest start order = %s", got)
+	}
+
+	store.opened = nil
+	cfg = testConfig(t)
+	cfg.Concurrency = 1
+	cfg.Order = config.OrderNewest
+	if _, err := Run(context.Background(), Request{Config: cfg, Dial: store.dial}); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(store.opened, ","); got != "mid.txt,large.bin,small.txt" {
+		t.Fatalf("newest start order = %s", got)
+	}
 }
 
 func TestEngineDryRunWritesNothing(t *testing.T) {

@@ -36,6 +36,9 @@ func TestLoadDefaultsAndEnv(t *testing.T) {
 	if cfg.Protocol != ProtocolAuto {
 		t.Fatalf("protocol = %s", cfg.Protocol)
 	}
+	if cfg.Order != OrderListed {
+		t.Fatalf("order = %s", cfg.Order)
+	}
 	if cfg.ConnectTimeout.Std() != 30*time.Second {
 		t.Fatalf("connect timeout = %s", cfg.ConnectTimeout.Std())
 	}
@@ -111,6 +114,33 @@ func TestDoneSuffixFallsBackToEnvThenDefault(t *testing.T) {
 	cfg.DoneSuffix = "nested/name"
 	if _, err := Validate(cfg); err == nil {
 		t.Fatal("done suffix with a slash was accepted")
+	}
+}
+
+func TestOrderIsValidated(t *testing.T) {
+	cfg := Defaults()
+	cfg.Host = "ftp.example.com"
+	cfg.Remote = "/drop"
+	cfg.Local = t.TempDir()
+	cfg.Password = "secret"
+	cfg.Order = ""
+	got, err := Validate(cfg)
+	if err != nil || got.Order != OrderListed {
+		t.Fatalf("empty order = %q %v", got.Order, err)
+	}
+	for _, order := range []string{OrderListed, OrderNewest, OrderOldest, OrderLargest, OrderSmallest, " NEWEST "} {
+		cfg.Order = order
+		got, err = Validate(cfg)
+		if err != nil {
+			t.Fatalf("order %q: %v", order, err)
+		}
+		if got.Order != strings.ToLower(strings.TrimSpace(order)) {
+			t.Fatalf("normalized order %q = %q", order, got.Order)
+		}
+	}
+	cfg.Order = "name"
+	if _, err := Validate(cfg); err == nil {
+		t.Fatal("unknown order accepted")
 	}
 }
 

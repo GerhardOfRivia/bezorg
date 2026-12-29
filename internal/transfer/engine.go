@@ -198,6 +198,9 @@ func (e *engine) run(ctx context.Context) (Result, error) {
 		e.emit()
 		return e.result(false), err
 	}
+	if SortFiles(files, e.cfg.Order) {
+		e.log.Warn("remote listing has no modification times; ordering by path", "order", e.cfg.Order)
+	}
 	var total int64
 	for _, file := range files {
 		if file.size > 0 {
@@ -244,7 +247,12 @@ func (e *engine) run(ctx context.Context) (Result, error) {
 	if workers > len(files) {
 		workers = len(files)
 	}
-	queue := newWorkQueue(files, e.cfg.Concurrency, e.cfg.EffectiveLarge())
+	var queue *workQueue
+	if e.cfg.Order == config.OrderListed {
+		queue = newWorkQueue(files, e.cfg.Concurrency, e.cfg.EffectiveLarge())
+	} else {
+		queue = newOrderedWorkQueue(files, e.cfg.Concurrency, e.cfg.EffectiveLarge())
+	}
 	smallPending, largePending := queue.depth()
 	metrics.QueueAdd("small", smallPending)
 	metrics.QueueAdd("large", largePending)
@@ -534,10 +542,11 @@ func (e *engine) prepare(listing remote.Listing) ([]remoteFile, error) {
 			rel = cleaned
 		}
 		item := remoteFile{
-			rel:    rel,
-			remote: file.Remote,
-			local:  file.Local,
-			size:   file.Size,
+			rel:     rel,
+			remote:  file.Remote,
+			local:   file.Local,
+			size:    file.Size,
+			modTime: file.ModTime,
 		}
 		if listing.RootIsFile && len(listing.Files) == 1 && !localIsDir && e.cfg.Local != "" {
 			item.local = e.cfg.Local

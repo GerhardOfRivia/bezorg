@@ -191,9 +191,10 @@ func (s *Session) List(ctx context.Context, remotePath string) (remote.Listing, 
 		return remote.Listing{
 			RootIsFile: true,
 			Files: []remote.File{{
-				Rel:    baseName(remotePath),
-				Remote: remotePath,
-				Size:   size,
+				Rel:     baseName(remotePath),
+				Remote:  remotePath,
+				Size:    size,
+				ModTime: s.timeOf(ctx, remotePath),
 			}},
 		}, nil
 	}
@@ -242,7 +243,7 @@ func (s *Session) walk(ctx context.Context, dir, prefix string, files *[]remote.
 					size = probed
 				}
 			}
-			*files = append(*files, remote.File{Rel: rel, Remote: remotePath, Size: size})
+			*files = append(*files, remote.File{Rel: rel, Remote: remotePath, Size: size, ModTime: entry.Time})
 		}
 	}
 	return nil
@@ -313,6 +314,22 @@ func (s *Session) sizeOf(ctx context.Context, remotePath string) (int64, error) 
 	}
 	s.touch()
 	return size, nil
+}
+
+// timeOf returns the remote modification time from MDTM. A missing or
+// unsupported timestamp is not a listing failure.
+func (s *Session) timeOf(ctx context.Context, remotePath string) time.Time {
+	var mod time.Time
+	err := s.call(ctx, func() error {
+		got, err := s.conn.GetTime(remotePath)
+		mod = got
+		return err
+	})
+	if err != nil {
+		return time.Time{}
+	}
+	s.touch()
+	return mod.UTC()
 }
 
 // OpenAt streams a file starting at offset. offset zero reads from the start.

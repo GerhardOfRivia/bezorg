@@ -198,7 +198,8 @@
           "private_key": {"type": "string"},
           "priority": {"type": "integer", "minimum": -1000000, "maximum": 1000000},
           "metadata": {"type": "object", "additionalProperties": true},
-          "done_suffix": {"type": "string", "description": "Suffix appended to destination for the completion manifest. Default .bezorg-done.json."}
+          "done_suffix": {"type": "string", "description": "Suffix appended to destination for the completion manifest. Default .bezorg-done.json."},
+          "order": {"type": "string", "enum": ["listed", "newest", "oldest", "largest", "smallest"], "description": "Download start order. Default listed keeps the remote walk order."}
         }
       },
       "Event": {

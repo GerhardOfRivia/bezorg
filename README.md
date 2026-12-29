@@ -110,6 +110,7 @@ Listing uses MLSD when the server advertises it, with LIST as a fallback. FTP is
 - **Resume.** FTP sends `REST` plus `RETR`. SFTP seeks to the local partial length. The partial name is the destination plus `.bezorg-partial`.
 - **Atomic completion.** The partial file is synced, the size is checked, and an optional checksum is checked. Only then is it renamed onto the final path.
 - **Mixed files.** Files at or above `large_min_bytes` (default 64 MiB), files of at least 8 MiB, use a separate lane. `large_concurrency` caps that lane (default 2 when concurrency is higher). The other workers stay on the small-file lane, so one multi-gigabyte raster cannot occupy every connection.
+- **Order.** `order: listed` (the default) keeps the remote walk order and that mixed-lane split. `newest`, `oldest`, `largest`, and `smallest` sort the listing and start files in that order. The large-file cap still applies: a large file waits when that cap is full, and a later eligible file can start. Several connections run at once, so files can finish out of order. Ties break on the relative path. A missing size or modification time sorts last. If a time order is requested and the listing has no times, the job logs a warning and orders by path.
 - **Keepalive.** During a long FTP transfer the control connection sends `NOOP`. SSH sends `keepalive@openssh.com`. TCP keepalive is enabled on both. A server that rejects a mid-transfer `NOOP` is disconnected and the next file dials again; the bytes already on disk are kept.
 - **Retries.** Timeouts, resets, short reads, `421`, `425`, `426`, and `530` retry with exponential backoff and a new connection. `421` and `530` also pull one connection slot out of circulation for 30 seconds. Shared FTP accounts often answer a session cap with `530`, including a generic login failure, so that reply is retried. Missing files do not retry. `job_retries` runs the whole job again after a transient failure; completed files are skipped.
 - **Checksums.** FTP uses `HASH` (then `XSHA256`, `XSHA1`, `XMD5`, or `MD5`) on the same worker connection that downloaded the file. Otherwise a sidecar named `<file>.sha256`, `<file>.sha1`, or `<file>.md5` is read. `checksum: require` fails a file when neither is available. SFTP has no standard hash command, so only sidecars are used. Checksums are streamed from disk after the download, not held in memory.
@@ -128,6 +129,7 @@ YAML keys match the flags (`large-concurrency` on the command line, `large_concu
 | `concurrency` | `6` | Connections per job. Hard cap 64. |
 | `large_concurrency` | `2` | Large-file streams. `0` picks the default. |
 | `large_min_bytes` | 64 MiB | Size that enters the large lane. |
+| `order` | `listed` | Download start order: `listed`, `newest`, `oldest`, `largest`, or `smallest`. |
 | `connect_timeout` | `30s` | Dial and login. |
 | `stall_timeout` | `2m` | No bytes received. The transfer is aborted and resumed. |
 | `keepalive` | `45s` | Control-connection keepalive. `0s` disables it. |

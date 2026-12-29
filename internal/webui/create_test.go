@@ -18,10 +18,11 @@ func TestCreateDownloadIsIdempotentAndValidatesPaths(t *testing.T) {
 		"destination":"` + dest + `",
 		"password":"s3cret",
 		"priority":4,
+		"order":"newest",
 		"metadata":{"sensor":"landsat"}
 	}`
 	first := postDownload(t, handler, body)
-	if first.Code != http.StatusCreated || strings.Contains(first.Body.String(), "s3cret") || !strings.Contains(first.Body.String(), `"external_id": "batch-42"`) || !strings.Contains(first.Body.String(), `"priority": 4`) || !strings.Contains(first.Body.String(), "landsat") {
+	if first.Code != http.StatusCreated || strings.Contains(first.Body.String(), "s3cret") || !strings.Contains(first.Body.String(), `"external_id": "batch-42"`) || !strings.Contains(first.Body.String(), `"priority": 4`) || !strings.Contains(first.Body.String(), `"order": "newest"`) || !strings.Contains(first.Body.String(), "landsat") {
 		t.Fatalf("create %d %s", first.Code, first.Body.String())
 	}
 	if !strings.Contains(first.Body.String(), `"remote": "/incoming/tile.tif"`) || !strings.Contains(first.Body.String(), `"host": "ftp.example"`) {
